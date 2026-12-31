@@ -13,11 +13,24 @@ def init():
     CREATE TABLE IF NOT EXISTS screen(pair_id TEXT PRIMARY KEY, requester TEXT, state TEXT, frame TEXT, ts INT);
     CREATE TABLE IF NOT EXISTS control(pair_id TEXT PRIMARY KEY, requester TEXT, action TEXT, pkg TEXT, state TEXT, ts INT, pin_hash TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS remote(id INTEGER PRIMARY KEY AUTOINCREMENT, pair_id TEXT, requester TEXT, action TEXT, x REAL, y REAL, x2 REAL, y2 REAL, dur INT, ts INT);
+    CREATE TABLE IF NOT EXISTS games(pair_id TEXT, kind TEXT, state TEXT, ts INT, PRIMARY KEY(pair_id,kind));
     ''')
     cols=[r[1] for r in c.execute('PRAGMA table_info(control)')]
     if 'pin_hash' not in cols: c.execute("ALTER TABLE control ADD COLUMN pin_hash TEXT DEFAULT ''")
     c.commit(); c.close()
 init()
+
+def game_view(st,kind,u,partner):
+    pn=partner['name'] if partner else ''
+    if kind=='gomoku':
+        return {'exists':1,'board':st['board'],'myColor':1 if u['token']==st.get('black') else 2,
+          'turnMine':st.get('turn')==u['token'],'winner':('draw' if st.get('winner')=='draw' else 'me' if st.get('winner')==u['token'] else 'ta' if st.get('winner') else ''),
+          'moves':st.get('moves',0),'partnerName':pn,'hasPartner':bool(partner and st.get('white'))}
+    pt=partner['token'] if partner else ''
+    return {'exists':1,'myRolled':u['token'] in st.get('rolls',{}),'taRolled':pt in st.get('rolls',{}),
+      'lastMe':st.get('last',{}).get(u['token'],0),'lastTa':st.get('last',{}).get(pt,0),
+      'scoreMe':st.get('scores',{}).get(u['token'],0),'scoreTa':st.get('scores',{}).get(pt,0),
+      'round':st.get('round',1),'partnerName':pn,'hasPartner':bool(partner)}
 class H(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
     def send_j(self,obj,code=200):
@@ -87,6 +100,59 @@ class H(BaseHTTPRequestHandler):
                 (pid,u['token'],act,cl(d.get('x')),cl(d.get('y')),cl(d.get('x2')),cl(d.get('y2')),dur,int(time.time())))
             c.execute('DELETE FROM remote WHERE pair_id=? AND ts<?',(pid,int(time.time())-60))
             c.commit(); return self.send_j({'ok':1})
+
+        if p=='/api/game':
+            kind=d.get('kind',''); act=d.get('action','')
+            if kind not in ('gomoku','dice'): return self.send_j({'error':'bad kind'},400)
+            partner=c.execute('SELECT token,name FROM users WHERE pair_id=? AND token!=?',(pid,u['token'])).fetchone()
+            row=c.execute('SELECT state FROM games WHERE pair_id=? AND kind=?',(pid,kind)).fetchone()
+            st=json.loads(row['state']) if row else None
+            def save(st):
+                c.execute('INSERT OR REPLACE INTO games VALUES(?,?,?,?)',(pid,kind,json.dumps(st),int(time.time()))); c.commit()
+            if kind=='gomoku':
+                N=11
+                if act=='reset' or st is None:
+                    st={'board':'0'*(N*N),'black':u['token'],'white':partner['token'] if partner else '','turn':u['token'],'winner':'','moves':0}
+                    save(st); return self.send_j(game_view(st,kind,u,partner))
+                if act!='move': return self.send_j({'error':'bad action'},400)
+                if st.get('winner'): return self.send_j({'error':'这局结束了，点重开'},409)
+                if st.get('turn')!=u['token']: return self.send_j({'error':'还没轮到你'},409)
+                try: x=int(d.get('x')); y=int(d.get('y'))
+                except Exception: return self.send_j({'error':'bad pos'},400)
+                if not(0<=x<N and 0<=y<N): return self.send_j({'error':'bad pos'},400)
+                b=list(st['board']); i=y*N+x
+                if b[i]!='0': return self.send_j({'error':'这里有子了'},409)
+                who='1' if u['token']==st['black'] else '2'; b[i]=who; st['moves']+=1
+                def win():
+                    for dx,dy in ((1,0),(0,1),(1,1),(1,-1)):
+                        cnt=1
+                        for sgn in (1,-1):
+                            for k in range(1,5):
+                                nx,ny=x+dx*k*sgn,y+dy*k*sgn
+                                if 0<=nx<N and 0<=ny<N and b[ny*N+nx]==who: cnt+=1
+                                else: break
+                        if cnt>=5: return True
+                    return False
+                if win(): st['winner']=u['token']
+                elif '0' not in b: st['winner']='draw'
+                else: st['turn']=st['white'] if u['token']==st['black'] else st['black']
+                st['board']=''.join(b); save(st); return self.send_j(game_view(st,kind,u,partner))
+            else: # dice
+                if act=='reset' or st is None:
+                    st={'rolls':{},'scores':{},'last':{},'round':1}
+                    save(st); return self.send_j(game_view(st,kind,u,partner))
+                if act!='roll': return self.send_j({'error':'bad action'},400)
+                if not partner: return self.send_j({'error':'对方还没配对'},409)
+                if u['token'] in st['rolls']: return self.send_j({'error':'你掷过了，等对方'},409)
+                st['rolls'][u['token']]=secrets.randbelow(6)+1
+                if partner['token'] in st['rolls']:
+                    me,ta=st['rolls'][u['token']],st['rolls'][partner['token']]
+                    st['last']={u['token']:me,partner['token']:ta}
+                    if me!=ta:
+                        w=u['token'] if me>ta else partner['token']
+                        st['scores'][w]=st['scores'].get(w,0)+1
+                    st['rolls']={}; st['round']+=1
+                save(st); return self.send_j(game_view(st,kind,u,partner))
         if p=='/api/screen/request':
             c.execute('INSERT OR REPLACE INTO screen VALUES(?,?,?,?,?)',(pid,u['token'],'requested','',int(time.time()))); c.commit(); return self.send_j({'ok':1})
         if p=='/api/screen/approve':
@@ -121,6 +187,14 @@ class H(BaseHTTPRequestHandler):
             if not scr: return self.send_j({'state':'none','frame':''})
             return self.send_j({'mine':scr['requester']==u['token'],'state':scr['state'],
                 'frame':scr['frame'] if scr['requester']==u['token'] else '','ts':scr['ts']})
+
+        if path=='/api/game':
+            kind=self.path.split('kind=')[1].split('&')[0] if 'kind=' in self.path else ''
+            if kind not in ('gomoku','dice'): return self.send_j({'error':'bad kind'},400)
+            partner=c.execute('SELECT token,name FROM users WHERE pair_id=? AND token!=?',(pid,u['token'])).fetchone()
+            row=c.execute('SELECT state FROM games WHERE pair_id=? AND kind=?',(pid,kind)).fetchone()
+            if not row: return self.send_j({'exists':0,'partnerName':partner['name'] if partner else ''})
+            return self.send_j(game_view(json.loads(row['state']),kind,u,partner))
         partner=c.execute('SELECT name,status,updated FROM users WHERE pair_id=? AND token!=?',(pid,u['token'])).fetchone()
         msgs=c.execute('SELECT sender,kind,body,ts FROM msgs WHERE pair_id=? ORDER BY id DESC LIMIT 100',(pid,)).fetchall()
         scr=c.execute('SELECT requester,state,frame,ts FROM screen WHERE pair_id=?',(pid,)).fetchone()
